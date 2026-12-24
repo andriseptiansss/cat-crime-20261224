@@ -1,217 +1,336 @@
-"""Cat crime scene: wordless comedy.
+#!/usr/bin/env python3
+"""Proud, muddy, innocent.
 
-Standard library only: the scene is drawn into a pixel buffer with
-small shape helpers (rectangles, ellipses, polygons, thick lines) and
-written out as a PNG with zlib + struct, so it runs in any bare
-Python 3 sandbox with nothing to install. No text anywhere.
+A wordless comic panel: a flower pot lies toppled in spilled soil on
+the left, a trail of muddy paw prints crosses the floor, and on the
+right the cat sits with chin high and chest out, radiating innocence.
+Standard library only -- shapes rasterised at 2x and box-downscaled,
+PNG encoded by hand with zlib and struct.
 """
 
 import math
 import os
+import random
 import struct
 import zlib
 
-W = H = 1024
+OUT = 1024
+SCALE = 2
+DIM = OUT * SCALE
 
 
-class Canvas:
-    def __init__(self, color):
-        self.px = bytearray(bytes(color) * W * H)
-
-    def rect(self, x0, y0, x1, y1, color):
-        x0, x1 = max(0, x0), min(W, x1)
-        if x1 <= x0:
-            return
-        row = bytes(color) * (x1 - x0)
-        for y in range(max(0, y0), min(H, y1)):
-            i = (y * W + x0) * 3
-            self.px[i:i + len(row)] = row
-
-    def ellipse(self, cx, cy, rx, ry, color):
-        for y in range(int(cy - ry), int(cy + ry) + 1):
-            t = (y - cy) / ry
-            if abs(t) > 1:
-                continue
-            dx = rx * math.sqrt(1 - t * t)
-            self.rect(int(cx - dx), y, int(cx + dx) + 1, y + 1, color)
-
-    def polygon(self, points, color):
-        ys = [p[1] for p in points]
-        for y in range(int(min(ys)), int(max(ys)) + 1):
-            nodes = []
-            for (x1, y1), (x2, y2) in zip(points, points[1:] + points[:1]):
-                if (y1 <= y < y2) or (y2 <= y < y1):
-                    nodes.append(x1 + (y - y1) * (x2 - x1) / (y2 - y1))
-            nodes.sort()
-            for a, b in zip(nodes[::2], nodes[1::2]):
-                self.rect(int(a), y, int(b) + 1, y + 1, color)
-
-    def line(self, x1, y1, x2, y2, width, color):
-        steps = int(max(abs(x2 - x1), abs(y2 - y1))) + 1
-        for s in range(steps + 1):
-            x = x1 + (x2 - x1) * s / steps
-            y = y1 + (y2 - y1) * s / steps
-            self.ellipse(x, y, width / 2, width / 2, color)
-
-    def save_png(self, path):
-        raw = b"".join(
-            b"\x00" + bytes(self.px[y * W * 3:(y + 1) * W * 3])
-            for y in range(H))
-
-        def chunk(tag, data):
-            return (struct.pack(">I", len(data)) + tag + data
-                    + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
-
-        png = (b"\x89PNG\r\n\x1a\n"
-               + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0))
-               + chunk(b"IDAT", zlib.compress(raw, 9))
-               + chunk(b"IEND", b""))
-        with open(path, "wb") as fh:
-            fh.write(png)
+def _mix(a, b, t):
+    return tuple(round(a[i] + (b[i] - a[i]) * t) for i in range(3))
 
 
-# Palette
-WALL = (233, 226, 214)
-FLOOR = (196, 164, 128)
-FLOOR_DARK = (170, 138, 104)
-BLACK = (38, 36, 42)
-WHITE = (255, 252, 246)
-PINK = (240, 150, 158)
-GREEN_EYE = (62, 160, 92)
-TERRA = (192, 96, 58)
-TERRA_DARK = (158, 72, 40)
-SOIL = (84, 58, 38)
-SOIL_DARK = (62, 42, 26)
-LEAF = (74, 158, 84)
-LEAF_DARK = (50, 124, 62)
-YELLOW = (250, 205, 40)
-INK = (30, 28, 34)
+class Painter:
+    """Tiny scanline rasteriser over an RGB bytearray."""
+
+    def __init__(self, dim, colour):
+        self.dim = dim
+        self.buf = bytearray(bytes(colour) * dim * dim)
+
+    def _row(self, y, xa, xb, colour):
+        if 0 <= y < self.dim:
+            xa = max(0, int(xa))
+            xb = min(self.dim - 1, int(xb))
+            if xb >= xa:
+                at = (y * self.dim + xa) * 3
+                self.buf[at:at + (xb - xa + 1) * 3] = bytes(colour) * (xb - xa + 1)
+
+    def box(self, x, y, w, h, colour):
+        for yy in range(int(y), int(y + h)):
+            self._row(yy, x, x + w - 1, colour)
+
+    def disc(self, cx, cy, rx, ry, colour):
+        top = int(cy - ry)
+        for yy in range(top, int(cy + ry) + 1):
+            frac = (yy - cy) / ry
+            if -1.0 <= frac <= 1.0:
+                half = rx * math.sqrt(1.0 - frac * frac)
+                self._row(yy, cx - half, cx + half, colour)
+
+    def ball(self, cx, cy, r, colour):
+        self.disc(cx, cy, r, r, colour)
+
+    def shape(self, points, colour):
+        lo = int(min(p[1] for p in points))
+        hi = int(max(p[1] for p in points))
+        count = len(points)
+        for yy in range(lo, hi + 1):
+            hits = []
+            for i in range(count):
+                x0, y0 = points[i]
+                x1, y1 = points[(i + 1) % count]
+                if (y0 <= yy < y1) or (y1 <= yy < y0):
+                    hits.append(x0 + (yy - y0) / (y1 - y0) * (x1 - x0))
+            hits.sort()
+            for i in range(0, len(hits) - 1, 2):
+                self._row(yy, hits[i], hits[i + 1], colour)
+
+    def stroke(self, x0, y0, x1, y1, width, colour):
+        length = math.hypot(x1 - x0, y1 - y0)
+        steps = max(1, int(length / max(1.0, width * 0.22)))
+        for i in range(steps + 1):
+            t = i / steps
+            self.ball(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, width / 2, colour)
+
+    def curve(self, points, width, colour):
+        for i in range(len(points) - 1):
+            self.stroke(points[i][0], points[i][1],
+                        points[i + 1][0], points[i + 1][1], width, colour)
+
+    def shrink(self):
+        """Box-downscale the 2x buffer to the final 1024x1024."""
+        result = bytearray(OUT * OUT * 3)
+        src, stride = self.buf, self.dim * 3
+        for y in range(OUT):
+            upper = 2 * y * stride
+            lower = upper + stride
+            dest = y * OUT * 3
+            for x in range(OUT):
+                a = upper + 6 * x
+                b = lower + 6 * x
+                d = dest + 3 * x
+                result[d] = (src[a] + src[a + 3] + src[b] + src[b + 3]) >> 2
+                result[d + 1] = (src[a + 1] + src[a + 4] + src[b + 1] + src[b + 4]) >> 2
+                result[d + 2] = (src[a + 2] + src[a + 5] + src[b + 2] + src[b + 5]) >> 2
+        return result
 
 
-def draw_cat(c):
-    # Tail sweeping right, white tip, soil on the end.
-    c.line(520, 845, 655, 878, 58, BLACK)
-    c.line(655, 878, 700, 822, 54, BLACK)
-    c.line(700, 822, 694, 772, 50, WHITE)
-    c.ellipse(696, 784, 19, 15, SOIL)
-    # Body: proud upright tuxedo.
-    c.ellipse(395, 695, 205, 235, BLACK)
-    c.ellipse(395, 725, 118, 175, WHITE)          # shirt front
-    c.ellipse(238, 855, 100, 78, BLACK)           # haunches
-    c.ellipse(552, 855, 100, 78, BLACK)
-    c.rect(322, 715, 375, 900, BLACK)             # front legs
-    c.rect(418, 715, 471, 900, BLACK)
-    c.ellipse(348, 902, 50, 29, WHITE)            # socks
-    c.ellipse(444, 902, 50, 29, WHITE)
-    c.ellipse(360, 895, 18, 10, SOIL)             # soil on one sock
-    for x in (330, 348, 366, 426, 444, 462):
-        c.line(x, 888, x, 912, 5, (190, 185, 180))
-    # One paw raised, presenting the scene.
-    c.line(540, 635, 648, 528, 56, BLACK)
-    c.ellipse(662, 510, 45, 41, WHITE)
-    c.ellipse(648, 522, 16, 11, SOIL)
-    for x in (640, 662, 684):
-        c.line(x, 484, x, 510, 5, (190, 185, 180))
-    # Head.
-    c.polygon([(278, 322), (262, 158), (392, 248)], BLACK)   # ears
-    c.polygon([(512, 322), (528, 158), (398, 248)], BLACK)
-    c.polygon([(296, 292), (286, 198), (368, 256)], PINK)
-    c.polygon([(494, 292), (504, 198), (422, 256)], PINK)
-    c.ellipse(395, 390, 178, 156, BLACK)
-    c.ellipse(395, 462, 102, 76, WHITE)           # muzzle
-    c.polygon([(395, 240), (352, 330), (438, 330)], WHITE)   # blaze
-    # Big innocent green eyes, looking straight at the viewer.
-    for cx in (328, 462):
-        c.ellipse(cx, 382, 44, 50, WHITE)
-        c.ellipse(cx, 388, 27, 38, GREEN_EYE)
-        c.ellipse(cx, 388, 13, 30, INK)
-        c.ellipse(cx - 10, 368, 8, 11, WHITE)
-    c.polygon([(378, 446), (412, 446), (395, 466)], PINK)    # nose
-    c.line(395, 466, 395, 480, 6, INK)
-    c.line(395, 480, 374, 488, 6, INK)
-    c.line(395, 480, 416, 488, 6, INK)
-    c.ellipse(478, 452, 17, 12, SOIL)             # soil on cheek
-    for dy in (-14, 0, 14):                       # whiskers
-        c.line(282, 452 + dy, 182, 442 + dy * 2, 5, WHITE)
-        c.line(508, 452 + dy, 608, 442 + dy * 2, 5, WHITE)
-    # A leaf stuck on his head like a hat.
-    c.polygon([(395, 238), (470, 168), (520, 190), (462, 258)], LEAF)
-    c.line(405, 232, 505, 188, 6, LEAF_DARK)
+def u(v):
+    return v * SCALE
 
 
-def draw_pot_and_soil(c):
-    # Soil spill spreading left toward the cat.
-    c.ellipse(790, 905, 215, 48, SOIL)
-    c.ellipse(640, 928, 130, 32, SOIL)
-    c.ellipse(905, 878, 95, 30, SOIL_DARK)
-    for x, y, r in ((585, 892, 14), (548, 922, 9), (950, 920, 12),
-                    (705, 955, 9), (845, 950, 11), (765, 868, 10)):
-        c.ellipse(x, y, r, r * 0.6, SOIL_DARK)
-    # Uprooted plant lying right of the pot, roots showing.
-    c.line(905, 845, 965, 760, 16, LEAF_DARK)
-    for x, y, rx, ry in ((975, 735, 52, 26), (925, 705, 44, 24),
-                         (985, 790, 46, 24), (940, 770, 40, 22)):
-        c.ellipse(x, y, rx, ry, LEAF)
-    for dx in (-26, -8, 12, 30):                  # roots
-        c.line(900, 850, 900 + dx, 895, 6, (214, 196, 160))
-    # Terracotta pot on its side, mouth toward the spill.
-    c.polygon([(700, 700), (862, 738), (845, 878), (685, 842)], TERRA)
-    c.polygon([(700, 700), (862, 738), (855, 782), (695, 746)], TERRA_DARK)
-    c.ellipse(698, 772, 36, 74, WHITE)            # rim highlight
-    c.ellipse(698, 772, 28, 64, TERRA_DARK)       # open mouth
-    c.ellipse(696, 772, 18, 50, SOIL)             # soil inside
-    # Crack down the pot body.
-    c.line(790, 742, 772, 792, 6, SOIL_DARK)
-    c.line(772, 792, 798, 838, 6, SOIL_DARK)
-    c.line(772, 792, 742, 818, 5, SOIL_DARK)
-    # Broken shards and the upturned saucer.
-    c.polygon([(620, 862), (672, 848), (660, 882)], TERRA)
-    c.polygon([(905, 905), (955, 892), (945, 922)], TERRA_DARK)
-    c.ellipse(575, 878, 62, 17, TERRA)
-    c.ellipse(575, 872, 46, 12, TERRA_DARK)
+# palette: sage wall, terracotta floor, grey cat, clay pot
+WALL_A = (214, 228, 205)
+WALL_B = (188, 210, 182)
+TILE = (198, 132, 96)
+TILE_LINE = (172, 106, 74)
+GREY = (128, 138, 152)
+GREY_DARK = (98, 108, 124)
+GREY_PALE = (226, 231, 236)
+CLAY = (190, 96, 62)
+CLAY_DARK = (156, 72, 44)
+SOIL = (92, 62, 40)
+SOIL_DARK = (66, 42, 26)
+LEAF = (74, 148, 84)
+LEAF_DARK = (52, 116, 64)
+INK = (40, 42, 52)
+WHITE = (255, 255, 252)
+NOSE = (232, 128, 138)
 
 
-def draw_evidence(c):
-    # Muddy paw prints leading away from the pot.
-    for x, y in ((600, 955), (505, 975), (415, 958), (322, 980)):
-        c.ellipse(x, y, 20, 15, SOIL_DARK)
-        for dx in (-20, -7, 7, 20):
-            c.ellipse(x + dx, y - 22, 7, 9, SOIL_DARK)
-    # Three blank yellow evidence tents.
-    for x, y, s in ((668, 952, 1.0), (878, 958, 0.85), (150, 928, 0.75)):
-        w, h = int(52 * s), int(62 * s)
-        c.polygon([(x - w, y), (x, y - h), (x + w, y)], YELLOW)
-        c.polygon([(x, y - h), (x + w, y), (x + int(w * 0.45), y)],
-                  (222, 176, 28))
-    # Yellow-and-black tape across the front corner.
-    c.polygon([(0, 985), (430, 1024), (0, 1024)], YELLOW)
-    for i in range(7):
-        x = i * 62
-        c.polygon([(x, 985 + i * 6), (x + 30, 988 + i * 6),
-                   (x + 8, 1024), (x - 22, 1024)], INK)
+def paw_print(p, cx, cy, size, angle, colour):
+    """One muddy print: main pad plus four toe beans, rotated a touch."""
+    ca, sa = math.cos(angle), math.sin(angle)
+    p.disc(u(cx), u(cy), u(size), u(size * 0.78), colour)
+    for dx, dy in [(-1.15, -0.85), (-0.4, -1.2), (0.4, -1.2), (1.15, -0.85)]:
+        ox = (dx * ca - dy * sa) * size
+        oy = (dx * sa + dy * ca) * size
+        p.disc(u(cx + ox), u(cy + oy), u(size * 0.42), u(size * 0.52), colour)
+
+
+def leaf(p, x, y, length, angle, colour):
+    tip_x = x + length * math.cos(angle)
+    tip_y = y + length * math.sin(angle)
+    mid_x = x + length * 0.5 * math.cos(angle)
+    mid_y = y + length * 0.5 * math.sin(angle)
+    spread = length * 0.30
+    perp = angle + math.pi / 2
+    p.shape([(u(x), u(y)),
+             (u(mid_x + spread * math.cos(perp)), u(mid_y + spread * math.sin(perp))),
+             (u(tip_x), u(tip_y)),
+             (u(mid_x - spread * math.cos(perp)), u(mid_y - spread * math.sin(perp)))],
+            colour)
+    p.stroke(u(x), u(y), u(tip_x), u(tip_y), u(4), LEAF_DARK)
+
+
+def render():
+    rng = random.Random(20261224)
+    p = Painter(DIM, WALL_A)
+
+    # sage wall, gentle gradient, then the tiled floor
+    floor_y = 640
+    for y in range(u(floor_y)):
+        p.box(0, y, DIM, 1, _mix(WALL_A, WALL_B, y / u(floor_y)))
+    p.box(0, u(floor_y - 16), DIM, u(16), (172, 194, 166))
+    p.box(0, u(floor_y), DIM, DIM - u(floor_y), TILE)
+    for ty in range(floor_y + 64, OUT, 72):
+        p.box(0, u(ty), DIM, u(4), TILE_LINE)
+    for row, ty in enumerate(range(floor_y, OUT, 72)):
+        offset = 90 if row % 2 else 0
+        for tx in range(offset, OUT, 180):
+            p.box(u(tx), u(ty), u(4), u(72), TILE_LINE)
+
+    # arched window letting in a slab of daylight
+    p.disc(u(512), u(268), u(150), u(150), (146, 116, 84))
+    p.box(u(362), u(268), u(300), u(240), (146, 116, 84))
+    p.disc(u(512), u(268), u(132), u(132), (206, 232, 238))
+    p.box(u(380), u(268), u(264), u(222), (206, 232, 238))
+    p.ball(u(574), u(206), u(40), (252, 224, 140))  # sun
+    p.disc(u(452), u(300), u(64), u(26), WHITE)     # cloud
+    p.disc(u(500), u(282), u(48), u(30), WHITE)
+    p.box(u(504), u(140), u(16), u(350), (146, 116, 84))
+    p.box(u(380), u(300), u(264), u(14), (146, 116, 84))
+    p.box(u(348), u(500), u(328), u(20), (164, 132, 96))  # sill
+
+    # ground shadows
+    p.disc(u(268), u(892), u(230), u(40), (176, 110, 78))
+    p.disc(u(742), u(900), u(216), u(42), (176, 110, 78))
+
+    # ---- spilled soil fanning out of the pot ----
+    p.disc(u(330), u(876), u(196), u(48), SOIL)
+    p.disc(u(210), u(902), u(132), u(34), SOIL)
+    p.disc(u(452), u(900), u(104), u(28), SOIL)
+    p.disc(u(320), u(858), u(118), u(30), (110, 76, 50))
+    for _ in range(90):  # gritty speckles, fixed seed = same every run
+        gx = rng.gauss(330, 150)
+        gy = rng.gauss(884, 26)
+        if 60 < gx < 620 and 812 < gy < 952:
+            p.ball(u(gx), u(gy), u(rng.uniform(2.5, 6)),
+                   SOIL_DARK if rng.random() < 0.6 else (134, 96, 62))
+    # a few escaped pebbles
+    for px, py, pr in [(540, 930, 10), (128, 940, 12), (486, 862, 8)]:
+        p.disc(u(px), u(py), u(pr), u(pr * 0.7), (150, 138, 126))
+
+    # ---- the toppled clay pot, mouth spilling toward the cat ----
+    p.shape([(u(168), u(726)), (u(352), u(700)), (u(372), u(832)),
+             (u(196), u(858))], CLAY)
+    p.shape([(u(186), u(822)), (u(366), u(798)), (u(372), u(832)),
+             (u(196), u(858))], CLAY_DARK)  # shaded underside
+    p.shape([(u(300), u(706)), (u(330), u(702)), (u(346), u(838)),
+             (u(316), u(842))], (214, 132, 92))  # sunlit band
+    p.disc(u(182), u(792), u(34), u(68), CLAY_DARK)   # pot base
+    p.disc(u(180), u(792), u(22), u(52), CLAY)
+    p.disc(u(360), u(766), u(40), u(70), CLAY_DARK)   # rim
+    p.disc(u(362), u(766), u(30), u(58), SOIL_DARK)   # soil still inside
+    p.disc(u(358), u(742), u(18), u(30), SOIL)
+    # hairline crack zig-zagging down the clay
+    p.curve([(u(258), u(718)), (u(244), u(756)), (u(268), u(788)),
+             (u(250), u(826))], u(5), CLAY_DARK)
+
+    # ---- the plant, leaning out of the wreck at a drunken angle ----
+    stem = [(372, 748), (430, 692), (478, 626), (500, 556)]
+    p.curve([(u(x), u(y)) for x, y in stem], u(13), LEAF_DARK)
+    leaf(p, 500, 556, 118, -1.15, LEAF)
+    leaf(p, 496, 566, 104, -0.35, LEAF)
+    leaf(p, 482, 620, 108, -2.05, LEAF)
+    leaf(p, 452, 668, 96, -0.15, (88, 164, 96))
+    leaf(p, 420, 700, 84, -2.5, (88, 164, 96))
+    # one brave little flower still holding on
+    for k in range(5):
+        a = k * 2 * math.pi / 5 - math.pi / 2
+        p.ball(u(512 + 26 * math.cos(a)), u(528 + 26 * math.sin(a)), u(20),
+               (244, 160, 180))
+    p.ball(u(512), u(528), u(15), (250, 206, 92))
+    # a fallen leaf on the tiles
+    leaf(p, 150, 918, 76, 0.25, LEAF_DARK)
+
+    # ---- muddy paw prints: the evidence trail, pot to cat ----
+    trail = [(438, 948, 19, 0.5), (512, 912, 19, 0.35), (572, 952, 20, 0.55),
+             (634, 918, 20, 0.3)]
+    for cx, cy, size, ang in trail:
+        paw_print(p, cx, cy, size, ang, SOIL_DARK)
+
+    # ---- the cat: seated tall at right, chin up, chest out ----
+    # tail wrapped neatly around the front, muddy tip
+    p.curve([(u(862), u(852)), (u(880), u(896)), (u(806), u(922)),
+             (u(706), u(922))], u(46), GREY)
+    p.ball(u(700), u(920), u(24), GREY_DARK)
+    p.ball(u(692), u(926), u(15), SOIL)  # mud on the tail tip
+
+    # haunches + upright torso
+    p.disc(u(646), u(806), u(96), u(96), GREY)
+    p.disc(u(842), u(806), u(96), u(96), GREY)
+    p.disc(u(744), u(712), u(148), u(196), GREY)
+    p.disc(u(744), u(738), u(84), u(138), GREY_PALE)  # proud pale chest
+    # tabby stripes on the flanks
+    for sx, sy, ex in [(622, 636, 664), (612, 706, 656),
+                       (866, 636, 824), (876, 706, 832)]:
+        p.stroke(u(sx), u(sy), u(ex), u(sy + 22), u(15), GREY_DARK)
+
+    # hind paws, both suspiciously muddy
+    p.disc(u(640), u(898), u(58), u(26), GREY)
+    p.disc(u(852), u(898), u(58), u(26), GREY)
+    p.disc(u(622), u(904), u(34), u(17), SOIL)
+    p.disc(u(868), u(904), u(34), u(17), SOIL)
+    # front legs planted straight, like a statue of innocence
+    p.stroke(u(700), u(768), u(694), u(888), u(50), GREY)
+    p.stroke(u(788), u(768), u(794), u(888), u(50), GREY)
+    p.disc(u(694), u(894), u(38), u(21), GREY)
+    p.disc(u(794), u(894), u(38), u(21), GREY)
+    p.disc(u(686), u(902), u(20), u(10), SOIL)  # muddy toes
+    p.disc(u(802), u(902), u(20), u(10), SOIL)
+
+    # ears, tall and unbothered
+    p.shape([(u(640), u(386)), (u(656), u(252)), (u(738), u(336))], GREY)
+    p.shape([(u(848), u(386)), (u(832), u(252)), (u(750), u(336))], GREY)
+    p.shape([(u(664), u(360)), (u(674), u(292)), (u(720), u(338))], NOSE)
+    p.shape([(u(824), u(360)), (u(814), u(292)), (u(768), u(338))], NOSE)
+
+    # head held high
+    p.ball(u(744), u(446), u(146), GREY)
+    p.disc(u(744), u(508), u(96), u(74), GREY_PALE)  # muzzle
+    for sx in (706, 744, 782):  # forehead stripes
+        p.stroke(u(sx), u(312), u(sx), u(350), u(13), GREY_DARK)
+    for sx, sy, ex in [(612, 462, 650), (618, 504, 654),
+                       (876, 462, 838), (870, 504, 834)]:
+        p.stroke(u(sx), u(sy), u(ex), u(sy + 8), u(11), GREY_DARK)
+    # a smudge of soil on one cheek -- the only confession
+    p.disc(u(656), u(540), u(17), u(10), SOIL)
+    p.ball(u(640), u(528), u(6), SOIL)
+    p.ball(u(674), u(552), u(5), SOIL_DARK)
+
+    # eyes gazing up and away, pure as snow
+    for ex in (690, 798):
+        p.disc(u(ex), u(440), u(37), u(45), WHITE)
+        p.disc(u(ex + 12), u(426), u(22), u(30), (70, 150, 170))
+        p.disc(u(ex + 14), u(424), u(11), u(20), INK)
+        p.ball(u(ex + 8), u(412), u(8), WHITE)
+        p.ball(u(ex + 20), u(442), u(4), WHITE)
+    # serene, slightly smug closed-mouth smile
+    p.shape([(u(728), u(504)), (u(760), u(504)), (u(744), u(521))], NOSE)
+    pts = [(744 + 30 * math.cos(a), 528 + 16 * math.sin(a))
+           for a in [i * math.pi / 24 for i in range(25)]]
+    p.curve([(u(x), u(y)) for x, y in pts], u(6), INK)
+    # whiskers, immaculate
+    for wy, tilt in [(492, -12), (514, 0), (536, 12)]:
+        p.stroke(u(692), u(wy), u(596), u(wy + tilt), u(5), WHITE)
+        p.stroke(u(796), u(wy), u(892), u(wy + tilt), u(5), WHITE)
+
+    return p.shrink()
+
+
+def png_bytes(rgb):
+    def chunk(tag, data):
+        body = tag + data
+        return struct.pack(">I", len(data)) + body + struct.pack(
+            ">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    scanlines = bytearray()
+    stride = OUT * 3
+    for y in range(OUT):
+        scanlines.append(0)
+        scanlines += rgb[y * stride:(y + 1) * stride]
+    header = struct.pack(">IIBBBBB", OUT, OUT, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(bytes(scanlines), 9))
+            + chunk(b"IEND", b""))
 
 
 def main():
-    c = Canvas(WALL)
-    # Crooked painting on the wall.
-    c.polygon([(70, 96), (318, 62), (340, 292), (92, 326)], (110, 78, 48))
-    c.polygon([(94, 116), (300, 88), (318, 274), (114, 302)],
-              (176, 205, 228))
-    c.ellipse(205, 168, 40, 40, (250, 205, 80))
-    c.polygon([(114, 302), (200, 212), (272, 292), (318, 274)],
-              (116, 176, 108))
-    # Floor.
-    c.rect(0, 862, W, H, FLOOR)
-    c.rect(0, 862, W, 880, FLOOR_DARK)
-    for y in (912, 962):
-        c.line(0, y, W, y, 4, FLOOR_DARK)
-    c.ellipse(405, 922, 275, 40, (178, 146, 110))  # shadow
-    draw_pot_and_soil(c)
-    draw_cat(c)
-    draw_evidence(c)
-    out = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    os.makedirs(out, exist_ok=True)
-    c.save_png(os.path.join(out, "entry.png"))
+    data = png_bytes(render())
+    try:
+        os.makedirs("/output", exist_ok=True)
+        target = "/output/entry.png"
+        with open(target, "wb") as fh:
+            fh.write(data)
+    except OSError:
+        target = os.path.join(os.getcwd(), "entry.png")
+        with open(target, "wb") as fh:
+            fh.write(data)
+    print("wrote %s (%d bytes)" % (target, len(data)))
 
 
 if __name__ == "__main__":
